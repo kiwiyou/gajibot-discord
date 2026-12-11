@@ -9,8 +9,10 @@ use tokio::io::AsyncWriteExt;
 use tracing::{error, warn};
 
 use super::{
-	cgroup::RenderCgroup, diag::MAX_USER_ERROR_CHARS, world::TypstRenderer, RenderError,
-	RenderOutput,
+	cgroup::RenderCgroup,
+	diag::MAX_USER_ERROR_CHARS,
+	world::{PageWidth, RenderOptions, Theme, TypstRenderer},
+	RenderError, RenderOutput,
 };
 use crate::config::Typst as TypstConfig;
 
@@ -37,7 +39,48 @@ impl From<WorkerExit> for ExitCode {
 	}
 }
 
+fn parse_worker_args<I, S>(args: I) -> Result<RenderOptions, String>
+where
+	I: IntoIterator<Item = S>,
+	S: AsRef<str>,
+{
+	let mut options = RenderOptions::default();
+	let mut iter = args.into_iter();
+	while let Some(arg) = iter.next() {
+		match arg.as_ref() {
+			"--theme" => {
+				let val = iter
+					.next()
+					.ok_or_else(|| "missing value for --theme".to_owned())?;
+				options.theme = val
+					.as_ref()
+					.parse::<Theme>()
+					.map_err(|()| format!("unknown --theme value: {}", val.as_ref()))?;
+			}
+			"--width" => {
+				let val = iter
+					.next()
+					.ok_or_else(|| "missing value for --width".to_owned())?;
+				options.width = val
+					.as_ref()
+					.parse::<PageWidth>()
+					.map_err(|()| format!("unknown --width value: {}", val.as_ref()))?;
+			}
+			other => return Err(format!("unknown worker argument: {other}")),
+		}
+	}
+	Ok(options)
+}
+
 pub fn run_typst_worker() -> ExitCode {
+	let options = match parse_worker_args(std::env::args().skip(2)) {
+		Ok(options) => options,
+		Err(err) => {
+			eprintln!("{err}");
+			return WorkerExit::Internal.into();
+		}
+	};
+
 	let Some(package_cache_dir) = std::env::var_os("TYPST_PACKAGE_CACHE_DIR").map(PathBuf::from)
 	else {
 		eprintln!("missing TYPST_PACKAGE_CACHE_DIR");
@@ -79,7 +122,7 @@ pub fn run_typst_worker() -> ExitCode {
 	};
 
 	let renderer = TypstRenderer::new(package_cache_dir, font_dir, rt);
-	match renderer.render(&code) {
+	match renderer.render(&code, options) {
 		Ok(output) => {
 			if output.page_count > 1 {
 				eprintln!("{PAGES_STDERR_PREFIX}{}", output.page_count);
@@ -111,9 +154,10 @@ pub(crate) async fn render_in_worker(
 	cgroup_dir: &Path,
 	render_id: &str,
 	code: &str,
+	options: RenderOptions,
 ) -> Result<RenderOutput, RenderError> {
 	let exe = std::env::current_exe().map_err(RenderError::internal)?;
-	render_in_worker_exe(&exe, config, cgroup_dir, render_id, code).await
+	render_in_worker_exe(&exe, config, cgroup_dir, render_id, code, options).await
 }
 
 async fn render_in_worker_exe(
@@ -122,20 +166,27 @@ async fn render_in_worker_exe(
 	cgroup_dir: &Path,
 	render_id: &str,
 	code: &str,
+	options: RenderOptions,
 ) -> Result<RenderOutput, RenderError> {
 	std::fs::create_dir_all(&config.package_cache_dir).map_err(RenderError::internal)?;
 	let cg = RenderCgroup::create(cgroup_dir, render_id, config.memory_limit_mb)
 		.map_err(RenderError::internal)?;
 
 	let mut cmd = tokio::process::Command::new(exe);
-	cmd.arg("typst-render")
-		.env_clear()
-		.env("TYPST_PACKAGE_CACHE_DIR", &config.package_cache_dir)
-		.current_dir(&config.package_cache_dir)
-		.stdin(Stdio::piped())
-		.stdout(Stdio::piped())
-		.stderr(Stdio::piped())
-		.kill_on_drop(true);
+	cmd.args([
+		"typst-render",
+		"--theme",
+		options.theme.as_str(),
+		"--width",
+		options.width.as_str(),
+	])
+	.env_clear()
+	.env("TYPST_PACKAGE_CACHE_DIR", &config.package_cache_dir)
+	.current_dir(&config.package_cache_dir)
+	.stdin(Stdio::piped())
+	.stdout(Stdio::piped())
+	.stderr(Stdio::piped())
+	.kill_on_drop(true);
 	if let Some(font_dir) = &config.font_dir {
 		cmd.env("TYPST_FONT_DIR", font_dir);
 	}
@@ -290,6 +341,25 @@ mod tests {
 	}
 
 	#[test]
+	fn parse_worker_args_strict() {
+		assert_eq!(
+			parse_worker_args(Vec::<&str>::new()),
+			Ok(RenderOptions::default())
+		);
+		assert_eq!(
+			parse_worker_args(["--theme", "transparent", "--width", "auto"]),
+			Ok(RenderOptions {
+				theme: Theme::Transparent,
+				width: PageWidth::Auto,
+			})
+		);
+		assert!(parse_worker_args(["--theme", "sepia"]).is_err());
+		assert!(parse_worker_args(["--width", "wide"]).is_err());
+		assert!(parse_worker_args(["--theme"]).is_err());
+		assert!(parse_worker_args(["--bogus"]).is_err());
+	}
+
+	#[test]
 	#[ignore]
 	fn worker_enforces_cgroup_limits() {
 		let exe = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gajibot");
@@ -318,6 +388,7 @@ mod tests {
 				&cgroup_dir,
 				"test-ok",
 				"$x^2$",
+				RenderOptions::default(),
 			))
 			.unwrap();
 		assert!(ok.webp.starts_with(b"RIFF"));
@@ -331,6 +402,7 @@ mod tests {
 				&cgroup_dir,
 				"test-multi",
 				"a #pagebreak() b",
+				RenderOptions::default(),
 			))
 			.unwrap();
 		assert_eq!(multi.page_count, 2);
@@ -342,6 +414,7 @@ mod tests {
 				&cgroup_dir,
 				"test-oom",
 				"#let a = range(100000000).map(x => x)",
+				RenderOptions::default(),
 			))
 			.unwrap_err();
 		assert!(
@@ -355,6 +428,7 @@ mod tests {
 				&cgroup_dir,
 				"test-cpu",
 				"#let x = 0\n#for _ in range(9999) { for _ in range(9999) { x += 1 } }",
+				RenderOptions::default(),
 			))
 			.unwrap_err();
 		assert!(matches!(timeout, RenderError::User(msg) if msg == "Rendering took too long"));

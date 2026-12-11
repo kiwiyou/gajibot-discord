@@ -1,5 +1,6 @@
 use std::{
 	path::{Path, PathBuf},
+	str::FromStr,
 	sync::Arc,
 };
 
@@ -18,7 +19,6 @@ use typst_kit::{
 	fonts::{self, FontStore},
 };
 use typst_layout::PagedDocument;
-use typst_render::RenderOptions;
 
 use super::{
 	diag::format_diagnostics,
@@ -26,11 +26,102 @@ use super::{
 	RenderError, RenderOutput,
 };
 
-const PREAMBLE: &str = concat!(
-	"#set page(width: 225pt, height: auto, margin: 10pt, fill: rgb(\"#1e1f22\"))\n",
-	"#set text(fill: rgb(\"#dbdee1\"))\n",
-);
-const PREAMBLE_LINES: usize = count_newlines(PREAMBLE);
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Theme {
+	#[default]
+	Dark,
+	White,
+	Transparent,
+}
+
+impl Theme {
+	pub(crate) const fn as_str(self) -> &'static str {
+		match self {
+			Self::Dark => "dark",
+			Self::White => "white",
+			Self::Transparent => "transparent",
+		}
+	}
+
+	const fn page_fill(self) -> &'static str {
+		match self {
+			// Discord dark-mode code block background (--background-secondary).
+			Self::Dark => "rgb(\"#2b2d31\")",
+			Self::White => "white",
+			Self::Transparent => "none",
+		}
+	}
+
+	const fn text_preamble(self) -> &'static str {
+		match self {
+			Self::Dark => "#set text(fill: white)\n",
+			Self::White | Self::Transparent => "",
+		}
+	}
+}
+
+impl FromStr for Theme {
+	type Err = ();
+
+	fn from_str(s: &str) -> Result<Self, Self::Err> {
+		match s {
+			"dark" => Ok(Self::Dark),
+			"white" => Ok(Self::White),
+			"transparent" => Ok(Self::Transparent),
+			_ => Err(()),
+		}
+	}
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageWidth {
+	#[default]
+	Default,
+	Auto,
+}
+
+impl PageWidth {
+	pub(crate) const fn as_str(self) -> &'static str {
+		match self {
+			Self::Default => "default",
+			Self::Auto => "auto",
+		}
+	}
+
+	const fn typst_expr(self) -> &'static str {
+		match self {
+			Self::Default => "225pt",
+			Self::Auto => "auto",
+		}
+	}
+}
+
+impl FromStr for PageWidth {
+	type Err = ();
+
+	fn from_str(s: &str) -> Result<Self, Self::Err> {
+		match s {
+			"default" => Ok(Self::Default),
+			"auto" => Ok(Self::Auto),
+			_ => Err(()),
+		}
+	}
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RenderOptions {
+	pub(crate) theme: Theme,
+	pub(crate) width: PageWidth,
+}
+
+fn build_preamble(options: RenderOptions) -> String {
+	format!(
+		"#set page(width: {}, height: auto, margin: 10pt, fill: {})\n{}",
+		options.width.typst_expr(),
+		options.theme.page_fill(),
+		options.theme.text_preamble(),
+	)
+}
 
 // Targets ~1 megapixel so small snippets are zoomed and large pages stay bounded.
 const DESIRED_RESOLUTION: f64 = 1000.0;
@@ -49,19 +140,6 @@ fn pixel_per_pt(width_pt: f64, height_pt: f64) -> Option<f64> {
 		return None;
 	}
 	Some((DESIRED_RESOLUTION / area.sqrt()).min(MAX_PIXELS_PER_POINT))
-}
-
-const fn count_newlines(s: &str) -> usize {
-	let bytes = s.as_bytes();
-	let mut i = 0;
-	let mut count = 0;
-	while i < bytes.len() {
-		if bytes[i] == b'\n' {
-			count += 1;
-		}
-		i += 1;
-	}
-	count
 }
 
 pub(super) struct TypstRenderer {
@@ -88,9 +166,15 @@ impl TypstRenderer {
 		}
 	}
 
-	pub(super) fn render(&self, code: &str) -> Result<RenderOutput, RenderError> {
-		let mut source = String::with_capacity(PREAMBLE.len() + code.len());
-		source.push_str(PREAMBLE);
+	pub(super) fn render(
+		&self,
+		code: &str,
+		options: RenderOptions,
+	) -> Result<RenderOutput, RenderError> {
+		let preamble = build_preamble(options);
+		let preamble_lines = preamble.bytes().filter(|&b| b == b'\n').count();
+		let mut source = String::with_capacity(preamble.len() + code.len());
+		source.push_str(&preamble);
 		source.push_str(code);
 
 		let main_id =
@@ -120,7 +204,7 @@ impl TypstRenderer {
 			RenderError::User(format_diagnostics(
 				world.main_id,
 				main_source.as_ref(),
-				PREAMBLE_LINES,
+				preamble_lines,
 				&errors,
 			))
 		})?;
@@ -151,7 +235,7 @@ impl TypstRenderer {
 
 		let pixmap = typst_render::render(
 			page,
-			&RenderOptions {
+			&typst_render::RenderOptions {
 				pixel_per_pt: Scalar::new(ppp),
 				render_bleed: false,
 			},
@@ -320,7 +404,7 @@ mod tests {
 	#[test]
 	fn render_math_to_webp() {
 		let renderer = test_renderer();
-		let output = renderer.render("$x^2$").unwrap();
+		let output = renderer.render("$x^2$", RenderOptions::default()).unwrap();
 		assert_eq!(output.page_count, 1);
 		assert!(output.webp.starts_with(b"RIFF"));
 		assert_eq!(&output.webp[8..12], b"WEBP");
@@ -342,19 +426,99 @@ mod tests {
 	#[test]
 	fn syntax_error_is_user_error() {
 		let renderer = test_renderer();
-		let err = renderer.render("#let x =").unwrap_err();
-		match err {
-			RenderError::User(msg) => {
-				assert!(msg.contains("1:"), "expected user line number in: {msg}");
+		for theme in [Theme::Dark, Theme::White, Theme::Transparent] {
+			for width in [PageWidth::Default, PageWidth::Auto] {
+				let opts = RenderOptions { theme, width };
+				let err = renderer.render("#let x =", opts).unwrap_err();
+				match err {
+					RenderError::User(msg) => {
+						assert!(
+							msg.contains("1:"),
+							"expected user line 1 for {opts:?}, got: {msg}"
+						);
+					}
+					RenderError::Internal(detail) => {
+						panic!("expected user error for {opts:?}, got internal: {detail}")
+					}
+				}
 			}
-			RenderError::Internal(detail) => panic!("expected user error, got internal: {detail}"),
 		}
+	}
+
+	#[test]
+	fn transparent_theme_has_transparent_corner() {
+		let renderer = test_renderer();
+		let opts = RenderOptions {
+			theme: Theme::Transparent,
+			width: PageWidth::Default,
+		};
+		let output = renderer.render("$x^2$", opts).unwrap();
+		let mut decoder = WebPDecoder::new(Cursor::new(&output.webp)).unwrap();
+		assert!(decoder.has_alpha());
+		let mut pixels = vec![0u8; decoder.output_buffer_size().unwrap()];
+		decoder.read_image(&mut pixels).unwrap();
+		assert!(
+			pixels[3] < 255,
+			"expected transparent corner, alpha={}",
+			pixels[3]
+		);
+	}
+
+	#[test]
+	fn white_theme_has_white_corner() {
+		let renderer = test_renderer();
+		let opts = RenderOptions {
+			theme: Theme::White,
+			width: PageWidth::Default,
+		};
+		let output = renderer.render("$x^2$", opts).unwrap();
+		let mut decoder = WebPDecoder::new(Cursor::new(&output.webp)).unwrap();
+		let mut pixels = vec![0u8; decoder.output_buffer_size().unwrap()];
+		decoder.read_image(&mut pixels).unwrap();
+		assert_eq!(&pixels[..3], &[255, 255, 255]);
+	}
+
+	#[test]
+	fn auto_width_is_narrower_than_default() {
+		let renderer = test_renderer();
+		let default_out = renderer
+			.render(
+				"$x$",
+				RenderOptions {
+					theme: Theme::Dark,
+					width: PageWidth::Default,
+				},
+			)
+			.unwrap();
+		let auto_out = renderer
+			.render(
+				"$x$",
+				RenderOptions {
+					theme: Theme::Dark,
+					width: PageWidth::Auto,
+				},
+			)
+			.unwrap();
+		let default_w = WebPDecoder::new(Cursor::new(&default_out.webp))
+			.unwrap()
+			.dimensions()
+			.0;
+		let auto_w = WebPDecoder::new(Cursor::new(&auto_out.webp))
+			.unwrap()
+			.dimensions()
+			.0;
+		assert!(
+			auto_w < default_w,
+			"expected auto width ({auto_w}) < default width ({default_w})"
+		);
 	}
 
 	#[test]
 	fn reject_too_tall_page() {
 		let renderer = test_renderer();
-		let err = renderer.render("#block(height: 5000pt)").unwrap_err();
+		let err = renderer
+			.render("#block(height: 5000pt)", RenderOptions::default())
+			.unwrap_err();
 		assert!(
 			matches!(err, RenderError::User(msg) if msg == format!("Rendered image too tall (max {MAX_DIM_PT}pt)"))
 		);
@@ -364,7 +528,7 @@ mod tests {
 	fn reject_too_wide_page() {
 		let renderer = test_renderer();
 		let err = renderer
-			.render("#set page(width: 5000pt)\nhello")
+			.render("#set page(width: 5000pt)\nhello", RenderOptions::default())
 			.unwrap_err();
 		assert!(
 			matches!(err, RenderError::User(msg) if msg == format!("Rendered image too wide (max {MAX_DIM_PT}pt)"))
@@ -375,7 +539,7 @@ mod tests {
 	fn reject_filesystem_read() {
 		let renderer = test_renderer();
 		assert!(matches!(
-			renderer.render(r#"#read("/etc/passwd")"#),
+			renderer.render(r#"#read("/etc/passwd")"#, RenderOptions::default()),
 			Err(RenderError::User(_))
 		));
 	}
@@ -384,7 +548,7 @@ mod tests {
 	fn reject_local_package_import() {
 		let renderer = test_renderer();
 		assert!(matches!(
-			renderer.render(r#"#import "@local/x:0.1.0""#),
+			renderer.render(r#"#import "@local/x:0.1.0""#, RenderOptions::default()),
 			Err(RenderError::User(_))
 		));
 	}

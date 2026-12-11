@@ -9,6 +9,7 @@ mod world;
 pub(crate) use cgroup::init_typst_cgroup;
 pub(crate) use worker::render_in_worker;
 pub use worker::run_typst_worker;
+pub(crate) use world::{PageWidth, RenderOptions, Theme};
 
 pub(super) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 

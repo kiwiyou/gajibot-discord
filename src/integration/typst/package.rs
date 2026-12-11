@@ -237,7 +237,10 @@ pub(super) fn sanitize_file_error(err: FileError, vpath: &VirtualPath) -> FileEr
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::integration::typst::{world::TypstRenderer, RenderError};
+	use crate::integration::typst::{
+		world::{RenderOptions, TypstRenderer},
+		RenderError,
+	};
 
 	#[test]
 	fn reject_symlink_in_package_tarball() {
@@ -271,13 +274,19 @@ mod tests {
 		let renderer = TypstRenderer::new(cache_dir.path().to_path_buf(), None, rt);
 
 		let output = renderer
-			.render("#import \"@preview/cetz:0.4.2\"\n$x^2$")
+			.render(
+				"#import \"@preview/cetz:0.4.2\"\n$x^2$",
+				RenderOptions::default(),
+			)
 			.unwrap();
 		assert!(output.webp.starts_with(b"RIFF"));
 		assert_eq!(&output.webp[8..12], b"WEBP");
 
 		let err = renderer
-			.render("#import \"@preview/nonexistent-pkg-99999:0.0.1\"")
+			.render(
+				"#import \"@preview/nonexistent-pkg-99999:0.0.1\"",
+				RenderOptions::default(),
+			)
 			.unwrap_err();
 		assert!(
 			matches!(err, RenderError::User(_)),
