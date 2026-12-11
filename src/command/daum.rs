@@ -85,6 +85,7 @@ impl DaumCommand {
 					color: Some(0x0090ff),
 					description: None,
 					fields: vec![],
+					flags: None,
 					footer: None,
 					image: None,
 					kind: "rich".into(),
