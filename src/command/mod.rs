@@ -26,6 +26,7 @@ impl CommandHandler {
 
 	#[tracing::instrument(skip(self, shard), fields(discord.shard = shard.id().number()))]
 	pub async fn run(&self, shard: &mut twilight_gateway::Shard) {
+		let self_id = self.client.current_user().await.unwrap().model().await.unwrap().id;
 		info!("begin handling event");
 		while let Some(receive) = shard.next_event(EventTypeFlags::MESSAGE_CREATE).await {
 			match receive {
@@ -37,6 +38,9 @@ impl CommandHandler {
 						"event received"
 					);
 					if let Event::MessageCreate(event) = event {
+						if event.author.id == self_id {
+							continue;
+						}
 						event!(
 							Level::INFO,
 							event.channel.id = event.channel_id.get(),
