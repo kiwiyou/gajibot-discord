@@ -11,7 +11,9 @@ use twilight_http::{client::InteractionClient, Client};
 use twilight_model::{
 	application::{
 		command::{Command, CommandType},
-		interaction::{application_command::CommandOptionValue, InteractionData},
+		interaction::{
+			application_command::CommandOptionValue, InteractionContextType, InteractionData,
+		},
 	},
 	channel::message::{component::ButtonStyle, AllowedMentions, Component, MessageFlags},
 	gateway::payload::incoming::InteractionCreate,
@@ -23,6 +25,7 @@ use twilight_model::{
 		marker::{ApplicationMarker, InteractionMarker, MessageMarker, UserMarker},
 		Id,
 	},
+	oauth::ApplicationIntegrationType,
 };
 use twilight_util::builder::{
 	command::{CommandBuilder, StringBuilder},
@@ -37,7 +40,7 @@ use crate::{
 };
 
 struct PreviewEntry {
-	user_id: Option<Id<UserMarker>>,
+	user_id: Id<UserMarker>,
 	bytes: Vec<u8>,
 }
 
@@ -74,6 +77,15 @@ impl TypstState {
 
 pub(super) fn command() -> Command {
 	CommandBuilder::new(COMMAND_NAME, "Render Typst code", CommandType::ChatInput)
+		.integration_types([
+			ApplicationIntegrationType::GuildInstall,
+			ApplicationIntegrationType::UserInstall,
+		])
+		.contexts([
+			InteractionContextType::Guild,
+			InteractionContextType::BotDm,
+			InteractionContextType::PrivateChannel,
+		])
 		.option(StringBuilder::new(CODE_OPTION_NAME, "Typst source").required(true))
 		.build()
 }
@@ -195,16 +207,17 @@ impl TypstCommand {
 			return;
 		}
 
-		let _in_flight_guard = if let Some(user_id) = self.user_id {
-			let Some(guard) = InFlightGuard::acquire(&self.state.in_flight, user_id) else {
-				let msg = "You already have a render in progress";
-				warn!(error = msg, "typst render user error");
-				self.send_error_reply(interaction, msg).await;
-				return;
-			};
-			Some(guard)
-		} else {
-			None
+		let Some(user_id) = self.user_id else {
+			error!("typst interaction missing invoking user id");
+			self.send_error_reply(interaction, INTERNAL_ERROR_MESSAGE)
+				.await;
+			return;
+		};
+		let Some(_in_flight_guard) = InFlightGuard::acquire(&self.state.in_flight, user_id) else {
+			let msg = "You already have a render in progress";
+			warn!(error = msg, "typst render user error");
+			self.send_error_reply(interaction, msg).await;
+			return;
 		};
 
 		let Ok(permit_result) =
@@ -223,11 +236,7 @@ impl TypstCommand {
 			return;
 		};
 
-		let render_id = format!(
-			"{}-{}",
-			self.user_id.map_or(0, Id::get),
-			self.interaction_id.get(),
-		);
+		let render_id = format!("{}-{}", user_id.get(), self.interaction_id.get());
 		let output =
 			match render_in_worker(&self.config.typst, &self.state.cgroup_dir, &render_id, code)
 				.await
@@ -298,13 +307,11 @@ impl TypstCommand {
 		};
 		{
 			let mut previews = self.state.previews.lock().unwrap();
-			if let Some(user_id) = self.user_id {
-				previews.retain(|_, entry| entry.user_id != Some(user_id));
-			}
+			previews.retain(|_, entry| entry.user_id != user_id);
 			previews.insert(
 				message.id,
 				PreviewEntry {
-					user_id: self.user_id,
+					user_id,
 					bytes: output.webp,
 				},
 			);
@@ -421,5 +428,34 @@ impl TypstCommand {
 		{
 			error!(error = ?err, "failed to send typst error response");
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn command_supports_user_and_guild_installs_in_all_contexts() {
+		let cmd = command();
+		assert_eq!(
+			cmd.integration_types.as_deref(),
+			Some(
+				&[
+					ApplicationIntegrationType::GuildInstall,
+					ApplicationIntegrationType::UserInstall,
+				][..]
+			)
+		);
+		assert_eq!(
+			cmd.contexts.as_deref(),
+			Some(
+				&[
+					InteractionContextType::Guild,
+					InteractionContextType::BotDm,
+					InteractionContextType::PrivateChannel,
+				][..]
+			)
+		);
 	}
 }
