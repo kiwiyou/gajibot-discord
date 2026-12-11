@@ -32,11 +32,24 @@ const PREAMBLE: &str = concat!(
 );
 const PREAMBLE_LINES: usize = count_newlines(PREAMBLE);
 
-const PIXEL_PER_PT: f64 = 96.0 / 72.0;
-const MAX_DIM_PX: u32 = 4096;
+// Targets ~1 megapixel so small snippets are zoomed and large pages stay bounded.
+const DESIRED_RESOLUTION: f64 = 1000.0;
+const MAX_PIXELS_PER_POINT: f64 = 5.0;
+const MAX_DIM_PT: f64 = 3072.0;
 const MAX_WEBP_MIB: usize = 10;
 const MAX_WEBP_BYTES: usize = MAX_WEBP_MIB * 1024 * 1024;
 const COMEMO_EVICT_AGE: usize = 10;
+
+fn pixel_per_pt(width_pt: f64, height_pt: f64) -> Option<f64> {
+	if !width_pt.is_finite() || !height_pt.is_finite() || width_pt <= 0.0 || height_pt <= 0.0 {
+		return None;
+	}
+	let area = width_pt * height_pt;
+	if !area.is_finite() || area <= 0.0 {
+		return None;
+	}
+	Some((DESIRED_RESOLUTION / area.sqrt()).min(MAX_PIXELS_PER_POINT))
+}
 
 const fn count_newlines(s: &str) -> usize {
 	let bytes = s.as_bytes();
@@ -118,23 +131,28 @@ impl TypstRenderer {
 		};
 
 		let size = page.frame.size();
-		let width_px = size.x.to_pt() * PIXEL_PER_PT;
-		if !width_px.is_finite() || width_px > f64::from(MAX_DIM_PX) {
+		let width_pt = size.x.to_pt();
+		let height_pt = size.y.to_pt();
+		if !width_pt.is_finite() || width_pt > MAX_DIM_PT {
 			return Err(RenderError::User(format!(
-				"Rendered image too wide (max {MAX_DIM_PX}px)"
+				"Rendered image too wide (max {MAX_DIM_PT}pt)"
 			)));
 		}
-		let height_px = size.y.to_pt() * PIXEL_PER_PT;
-		if !height_px.is_finite() || height_px > f64::from(MAX_DIM_PX) {
+		if !height_pt.is_finite() || height_pt > MAX_DIM_PT {
 			return Err(RenderError::User(format!(
-				"Rendered image too tall (max {MAX_DIM_PX}px)"
+				"Rendered image too tall (max {MAX_DIM_PT}pt)"
 			)));
 		}
+		let Some(ppp) = pixel_per_pt(width_pt, height_pt) else {
+			return Err(RenderError::User(
+				"Rendered page has invalid size".to_owned(),
+			));
+		};
 
 		let pixmap = typst_render::render(
 			page,
 			&RenderOptions {
-				pixel_per_pt: Scalar::new(PIXEL_PER_PT),
+				pixel_per_pt: Scalar::new(ppp),
 				render_bleed: false,
 			},
 		);
@@ -307,7 +325,18 @@ mod tests {
 		assert!(output.webp.starts_with(b"RIFF"));
 		assert_eq!(&output.webp[8..12], b"WEBP");
 		let decoder = WebPDecoder::new(Cursor::new(&output.webp)).unwrap();
-		assert_eq!(decoder.dimensions().0, 300);
+		assert_eq!(decoder.dimensions().0, 1125);
+	}
+
+	#[test]
+	fn adaptive_pixel_per_pt() {
+		assert_eq!(pixel_per_pt(225.0, 30.0), Some(MAX_PIXELS_PER_POINT));
+		assert!((pixel_per_pt(225.0, 400.0).unwrap() - (1000.0 / 300.0)).abs() < 1e-12);
+		assert_eq!(pixel_per_pt(1000.0, 1000.0), Some(1.0));
+		assert_eq!(pixel_per_pt(0.0, 100.0), None);
+		assert_eq!(pixel_per_pt(-10.0, -10.0), None);
+		assert_eq!(pixel_per_pt(f64::NAN, 100.0), None);
+		assert_eq!(pixel_per_pt(f64::INFINITY, 100.0), None);
 	}
 
 	#[test]
@@ -327,7 +356,7 @@ mod tests {
 		let renderer = test_renderer();
 		let err = renderer.render("#block(height: 5000pt)").unwrap_err();
 		assert!(
-			matches!(err, RenderError::User(msg) if msg == "Rendered image too tall (max 4096px)")
+			matches!(err, RenderError::User(msg) if msg == format!("Rendered image too tall (max {MAX_DIM_PT}pt)"))
 		);
 	}
 
@@ -338,7 +367,7 @@ mod tests {
 			.render("#set page(width: 5000pt)\nhello")
 			.unwrap_err();
 		assert!(
-			matches!(err, RenderError::User(msg) if msg == "Rendered image too wide (max 4096px)")
+			matches!(err, RenderError::User(msg) if msg == format!("Rendered image too wide (max {MAX_DIM_PT}pt)"))
 		);
 	}
 
