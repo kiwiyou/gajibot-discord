@@ -6,6 +6,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 http-body-util = "0.1.5"
 hyper = { version = "1.11.1", features = ["http1", "http2", "client"] }
 hyper-rustls = { version = "0.27.9", default-features = false, features = [
@@ -19,6 +20,7 @@ hyper-util = { version = "0.1.20", features = [
 	"http2",
 	"tokio",
 ] }
+image-webp = { version = "0.2.5", default-features = false }
 opentelemetry = { version = "0.33.1", optional = true }
 opentelemetry-appender-tracing = { version = "0.33.1", optional = true, features = [
 	"experimental_span_attributes",
@@ -44,17 +46,25 @@ opentelemetry_sdk = { version = "0.33.1", optional = true, features = [
 ] }
 percent-encoding = "2.3.2"
 rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs"] }
+tar = { version = "0.4.46", default-features = false }
+tempfile = { version = "3.27.0", default-features = false }
+time = { version = "0.3.55", default-features = false, features = ["std"] }
 tracing = "0.1.44"
 tracing-opentelemetry = { version = "0.34.0", optional = true }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 twilight-gateway = "0.18.0"
 twilight-http = "0.18.0"
 twilight-model = "0.18.0"
+twilight-util = { version = "0.18.0", features = ["builder"] }
+typst = "0.15.1"
+typst-kit = { version = "0.15.1", features = ["embedded-fonts"] }
+typst-layout = "0.15.1"
+typst-render = "0.15.1"
 
 [dependencies.tokio]
 version = "1.53.1"
 default-features = false
-features = ["rt-multi-thread"]
+features = ["io-util", "process", "rt-multi-thread", "sync", "time"]
 
 [features]
 otel = [

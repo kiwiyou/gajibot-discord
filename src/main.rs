@@ -3,7 +3,14 @@ use gajibot::command::CommandHandler;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer};
 use twilight_gateway::{Intents, ShardId};
 
-fn main() {
+fn main() -> std::process::ExitCode {
+	if std::env::args_os()
+		.nth(1)
+		.is_some_and(|arg| arg == "typst-render")
+	{
+		return gajibot::integration::run_typst_worker();
+	}
+
 	let rt = tokio::runtime::Builder::new_multi_thread()
 		.enable_time()
 		.enable_io()
@@ -105,6 +112,7 @@ fn main() {
 	registry.init();
 
 	rt.block_on(run_bot());
+	std::process::ExitCode::SUCCESS
 }
 
 async fn run_bot() {
