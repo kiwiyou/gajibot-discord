@@ -1,12 +1,11 @@
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Bytes, Request, Version};
-use hyper_rustls::{ConfigBuilderExt, HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::{
-	client::legacy::{connect::HttpConnector, Client},
-	rt::TokioExecutor,
-};
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use tracing::info;
+
+use super::http::https_client;
 
 #[derive(Clone)]
 pub struct DaumClient {
@@ -15,21 +14,9 @@ pub struct DaumClient {
 
 impl Default for DaumClient {
 	fn default() -> Self {
-		let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-		let tls_config = rustls::ClientConfig::builder_with_provider(provider)
-			.with_safe_default_protocol_versions()
-			.unwrap()
-			.try_with_platform_verifier()
-			.unwrap()
-			.with_no_client_auth();
-		let https_config = HttpsConnectorBuilder::new()
-			.with_tls_config(tls_config)
-			.https_only()
-			.enable_http2()
-			.build();
-		let client =
-			hyper_util::client::legacy::Client::builder(TokioExecutor::new()).build(https_config);
-		Self { client }
+		Self {
+			client: https_client(),
+		}
 	}
 }
 
