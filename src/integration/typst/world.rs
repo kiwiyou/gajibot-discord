@@ -90,7 +90,7 @@ impl PageWidth {
 
 	const fn typst_expr(self) -> &'static str {
 		match self {
-			Self::Default => "225pt",
+			Self::Default => "300pt",
 			Self::Auto => "auto",
 		}
 	}
@@ -409,12 +409,12 @@ mod tests {
 		assert!(output.webp.starts_with(b"RIFF"));
 		assert_eq!(&output.webp[8..12], b"WEBP");
 		let decoder = WebPDecoder::new(Cursor::new(&output.webp)).unwrap();
-		assert_eq!(decoder.dimensions().0, 1125);
+		assert_eq!(decoder.dimensions().0, 1500);
 	}
 
 	#[test]
 	fn adaptive_pixel_per_pt() {
-		assert_eq!(pixel_per_pt(225.0, 30.0), Some(MAX_PIXELS_PER_POINT));
+		assert_eq!(pixel_per_pt(300.0, 30.0), Some(MAX_PIXELS_PER_POINT));
 		assert!((pixel_per_pt(225.0, 400.0).unwrap() - (1000.0 / 300.0)).abs() < 1e-12);
 		assert_eq!(pixel_per_pt(1000.0, 1000.0), Some(1.0));
 		assert_eq!(pixel_per_pt(0.0, 100.0), None);
