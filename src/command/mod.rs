@@ -36,19 +36,16 @@ impl CommandHandler {
 						event.guild.id = event.guild_id().map(|id| id.get()),
 						"event received"
 					);
-					match event {
-						Event::MessageCreate(event) => {
-							event!(
-								Level::INFO,
-								event.channel.id = event.channel_id.get(),
-								event.message.id = event.id.get(),
-								"message received"
-							);
-							if let Some(command) = self.extract_daum(&event) {
-								tokio::spawn(command.handle());
-							}
+					if let Event::MessageCreate(event) = event {
+						event!(
+							Level::INFO,
+							event.channel.id = event.channel_id.get(),
+							event.message.id = event.id.get(),
+							"message received"
+						);
+						if let Some(command) = self.extract_daum(&event) {
+							tokio::spawn(command.handle());
 						}
-						_ => {}
 					}
 				}
 				Err(e) => {
