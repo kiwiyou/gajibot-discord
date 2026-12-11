@@ -37,7 +37,6 @@ impl CommandHandler {
 						"event received"
 					);
 					match event {
-						Event::GatewayClose(_) => break,
 						Event::MessageCreate(event) => {
 							event!(
 								Level::INFO,
