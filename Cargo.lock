@@ -280,7 +280,6 @@ dependencies = [
 name = "gajibot"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "http-body-util",
  "hyper",
  "hyper-rustls",
