@@ -22,7 +22,7 @@ use crate::integration::http::https_client;
 
 pub(super) const PREVIEW_NAMESPACE: &str = "preview";
 const UNIVERSE_BASE_URL: &str = "https://packages.typst.org/preview";
-const USER_AGENT: &str = concat!("gajibot/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("gajibot/", env!("GIT_REV"));
 const MAX_PACKAGE_MIB: usize = 32;
 const MAX_PACKAGE_BYTES: usize = MAX_PACKAGE_MIB * 1024 * 1024;
 const MAX_DECOMPRESSED_MIB: u64 = 64;
