@@ -76,3 +76,8 @@ otel = [
 	"dep:tracing-opentelemetry",
 ]
 opentelemetry = ["dep:opentelemetry"]
+
+# citationberg 0.7.0 on crates.io pins quick-xml 0.38 (RUSTSEC-2026-0194, RUSTSEC-2026-0195);
+# upstream main moved to quick-xml 0.41. Drop this once a fixed release is published.
+[patch.crates-io]
+citationberg = { git = "https://github.com/typst/citationberg", rev = "f403ea4262d6575061cc3ae843468fe948a4e55d" }
