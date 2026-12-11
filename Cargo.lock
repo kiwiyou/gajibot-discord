@@ -756,6 +756,7 @@ dependencies = [
  "opentelemetry_sdk",
  "percent-encoding",
  "rustls",
+ "serde_json",
  "tar",
  "tempfile",
  "time",

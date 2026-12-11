@@ -11,13 +11,10 @@ use twilight_http::{client::InteractionClient, Client};
 use twilight_model::{
 	application::{
 		command::{Command, CommandType},
-		interaction::{
-			application_command::CommandOptionValue, modal::ModalInteractionComponent,
-			InteractionContextType, InteractionData,
-		},
+		interaction::{modal::ModalInteractionComponent, InteractionContextType, InteractionData},
 	},
 	channel::message::{
-		component::{ButtonStyle, TextInput, TextInputStyle},
+		component::{ButtonStyle, SelectMenuType, TextInput, TextInputStyle},
 		AllowedMentions, Component, MessageFlags,
 	},
 	gateway::payload::incoming::InteractionCreate,
@@ -32,9 +29,11 @@ use twilight_model::{
 	oauth::ApplicationIntegrationType,
 };
 use twilight_util::builder::{
-	command::{CommandBuilder, StringBuilder},
+	command::CommandBuilder,
 	interaction_response::{ChannelMessageBuilder, ModalBuilder},
-	message::{ActionRowBuilder, ButtonBuilder},
+	message::{
+		ActionRowBuilder, ButtonBuilder, LabelBuilder, SelectMenuBuilder, SelectMenuOptionBuilder,
+	},
 };
 
 use crate::{
@@ -46,41 +45,41 @@ use crate::{
 	},
 };
 
-struct FailedCodeEntry {
+struct FailedAttemptEntry {
 	generation: u64,
 	code: String,
+	options: RenderOptions,
 }
 
 #[derive(Default)]
-struct FailedCodeStore {
+struct FailedAttemptStore {
 	next_generation: u64,
-	entries: HashMap<Id<UserMarker>, FailedCodeEntry>,
+	entries: HashMap<Id<UserMarker>, FailedAttemptEntry>,
 }
 
 type TypstInFlight = Arc<Mutex<HashSet<Id<UserMarker>>>>;
 
 const COMMAND_NAME: &str = "typst";
-const THEME_OPTION_NAME: &str = "theme";
-const WIDTH_OPTION_NAME: &str = "width";
-const MODAL_CUSTOM_ID_PREFIX: &str = "typst_modal";
+const MODAL_CUSTOM_ID: &str = "typst_modal";
 const MODAL_TITLE: &str = "Typst";
+const THEME_SELECT_ID: &str = "theme";
+const WIDTH_SELECT_ID: &str = "width";
 const CODE_INPUT_ID: &str = "code";
-const CODE_INPUT_LABEL: &str = "Typst code";
 const CODE_INPUT_MIN_LENGTH: u16 = 1;
 const CODE_INPUT_MAX_LENGTH: u16 = 4000;
-const EDIT_BUTTON_ID_PREFIX: &str = "typst_edit";
+const EDIT_BUTTON_ID: &str = "typst_edit";
 const ATTACHMENT_NAME: &str = "typst.webp";
 const INTERNAL_ERROR_MESSAGE: &str = "Rendering failed.";
 const FAST_RESPONSE_TIMEOUT: Duration = Duration::from_millis(2500);
 const PERMIT_TIMEOUT: Duration = Duration::from_secs(10);
-const FAILED_CODE_TTL: Duration = Duration::from_secs(15 * 60);
+const FAILED_ATTEMPT_TTL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Clone)]
 pub(super) struct TypstState {
 	cgroup_dir: Arc<PathBuf>,
 	semaphore: Arc<Semaphore>,
 	in_flight: TypstInFlight,
-	failed_codes: Arc<Mutex<FailedCodeStore>>,
+	failed_attempts: Arc<Mutex<FailedAttemptStore>>,
 }
 
 impl TypstState {
@@ -89,24 +88,29 @@ impl TypstState {
 			cgroup_dir: Arc::new(init_typst_cgroup()),
 			semaphore: Arc::new(Semaphore::new(config.max_concurrent)),
 			in_flight: Arc::new(Mutex::new(HashSet::new())),
-			failed_codes: Arc::new(Mutex::new(FailedCodeStore::default())),
+			failed_attempts: Arc::new(Mutex::new(FailedAttemptStore::default())),
 		}
 	}
 
-	fn save_failed_code(&self, user_id: Id<UserMarker>, code: String) {
+	fn save_failed_attempt(&self, user_id: Id<UserMarker>, code: String, options: RenderOptions) {
 		let generation = {
-			let mut store = self.failed_codes.lock().unwrap();
+			let mut store = self.failed_attempts.lock().unwrap();
 			store.next_generation = store.next_generation.wrapping_add(1);
 			let generation = store.next_generation;
-			store
-				.entries
-				.insert(user_id, FailedCodeEntry { generation, code });
+			store.entries.insert(
+				user_id,
+				FailedAttemptEntry {
+					generation,
+					code,
+					options,
+				},
+			);
 			generation
 		};
-		let failed_codes = self.failed_codes.clone();
+		let failed_attempts = self.failed_attempts.clone();
 		tokio::spawn(async move {
-			tokio::time::sleep(FAILED_CODE_TTL).await;
-			let mut store = failed_codes.lock().unwrap();
+			tokio::time::sleep(FAILED_ATTEMPT_TTL).await;
+			let mut store = failed_attempts.lock().unwrap();
 			if store
 				.entries
 				.get(&user_id)
@@ -117,17 +121,21 @@ impl TypstState {
 		});
 	}
 
-	fn clear_failed_code(&self, user_id: Id<UserMarker>) {
-		self.failed_codes.lock().unwrap().entries.remove(&user_id);
+	fn clear_failed_attempt(&self, user_id: Id<UserMarker>) {
+		self.failed_attempts
+			.lock()
+			.unwrap()
+			.entries
+			.remove(&user_id);
 	}
 
-	fn get_failed_code(&self, user_id: Id<UserMarker>) -> Option<String> {
-		self.failed_codes
+	fn get_failed_attempt(&self, user_id: Id<UserMarker>) -> Option<(String, RenderOptions)> {
+		self.failed_attempts
 			.lock()
 			.unwrap()
 			.entries
 			.get(&user_id)
-			.map(|entry| entry.code.clone())
+			.map(|entry| (entry.code.clone(), entry.options))
 	}
 }
 
@@ -142,19 +150,6 @@ pub(super) fn command() -> Command {
 			InteractionContextType::BotDm,
 			InteractionContextType::PrivateChannel,
 		])
-		.option(
-			StringBuilder::new(THEME_OPTION_NAME, "Background and text theme").choices([
-				(Theme::Dark.as_str(), Theme::Dark.as_str()),
-				(Theme::White.as_str(), Theme::White.as_str()),
-				(Theme::Transparent.as_str(), Theme::Transparent.as_str()),
-			]),
-		)
-		.option(
-			StringBuilder::new(WIDTH_OPTION_NAME, "Page width mode").choices([
-				(PageWidth::Default.as_str(), PageWidth::Default.as_str()),
-				(PageWidth::Auto.as_str(), PageWidth::Auto.as_str()),
-			]),
-		)
 		.build()
 }
 
@@ -169,17 +164,16 @@ pub(super) struct TypstCommand {
 	state: TypstState,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ModalSubmission {
+	code: String,
+	options: RenderOptions,
+}
+
 enum TypstAction {
-	OpenModal {
-		options: RenderOptions,
-	},
-	SubmitModal {
-		code: String,
-		options: RenderOptions,
-	},
-	Edit {
-		options: RenderOptions,
-	},
+	OpenModal,
+	SubmitModal(Result<ModalSubmission, String>),
+	Edit,
 }
 
 struct InFlightGuard {
@@ -202,28 +196,6 @@ impl Drop for InFlightGuard {
 	}
 }
 
-fn format_custom_id(prefix: &str, options: RenderOptions) -> String {
-	format!(
-		"{prefix}:{}:{}",
-		options.theme.as_str(),
-		options.width.as_str()
-	)
-}
-
-fn parse_custom_id(prefix: &str, custom_id: &str) -> Option<Result<RenderOptions, ()>> {
-	let rest = custom_id.strip_prefix(prefix)?.strip_prefix(':')?;
-	let mut parts = rest.split(':');
-	let parsed = (|| {
-		let theme = parts.next()?.parse::<Theme>().ok()?;
-		let width = parts.next()?.parse::<PageWidth>().ok()?;
-		if parts.next().is_some() {
-			return None;
-		}
-		Some(RenderOptions { theme, width })
-	})();
-	Some(parsed.ok_or(()))
-}
-
 impl CommandHandler {
 	pub(super) fn extract_typst(
 		&self,
@@ -232,48 +204,13 @@ impl CommandHandler {
 	) -> Option<TypstCommand> {
 		let action = match event.data.as_ref()? {
 			InteractionData::ApplicationCommand(data) if data.name == COMMAND_NAME => {
-				let mut options = RenderOptions::default();
-				for opt in &data.options {
-					match (opt.name.as_str(), &opt.value) {
-						(THEME_OPTION_NAME, CommandOptionValue::String(val)) => {
-							let Ok(theme) = val.parse::<Theme>() else {
-								error!(theme = %val, "unknown typst theme option");
-								return None;
-							};
-							options.theme = theme;
-						}
-						(WIDTH_OPTION_NAME, CommandOptionValue::String(val)) => {
-							let Ok(width) = val.parse::<PageWidth>() else {
-								error!(width = %val, "unknown typst width option");
-								return None;
-							};
-							options.width = width;
-						}
-						_ => {}
-					}
-				}
-				TypstAction::OpenModal { options }
+				TypstAction::OpenModal
 			}
-			InteractionData::ModalSubmit(data) => {
-				let options = match parse_custom_id(MODAL_CUSTOM_ID_PREFIX, &data.custom_id)? {
-					Ok(options) => options,
-					Err(()) => {
-						error!(custom_id = %data.custom_id, "unknown typst modal custom_id");
-						return None;
-					}
-				};
-				let code = extract_modal_code(&data.components)?;
-				TypstAction::SubmitModal { code, options }
+			InteractionData::ModalSubmit(data) if data.custom_id == MODAL_CUSTOM_ID => {
+				TypstAction::SubmitModal(extract_modal_submission(&data.components))
 			}
-			InteractionData::MessageComponent(data) => {
-				let options = match parse_custom_id(EDIT_BUTTON_ID_PREFIX, &data.custom_id)? {
-					Ok(options) => options,
-					Err(()) => {
-						error!(custom_id = %data.custom_id, "unknown typst edit custom_id");
-						return None;
-					}
-				};
-				TypstAction::Edit { options }
+			InteractionData::MessageComponent(data) if data.custom_id == EDIT_BUTTON_ID => {
+				TypstAction::Edit
 			}
 			_ => return None,
 		};
@@ -291,35 +228,101 @@ impl CommandHandler {
 	}
 }
 
-fn extract_modal_code(components: &[ModalInteractionComponent]) -> Option<String> {
+fn extract_modal_submission(
+	components: &[ModalInteractionComponent],
+) -> Result<ModalSubmission, String> {
+	let mut theme = None;
+	let mut width = None;
+	let mut code = None;
+
 	for component in components {
-		match component {
+		let ModalInteractionComponent::Label(label) = component else {
+			continue;
+		};
+		match label.component.as_ref() {
+			ModalInteractionComponent::StringSelect(select)
+				if select.custom_id == THEME_SELECT_ID =>
+			{
+				let [val] = select.values.as_slice() else {
+					return Err(format!(
+						"expected 1 theme value, got {}",
+						select.values.len()
+					));
+				};
+				theme = Some(
+					val.parse::<Theme>()
+						.map_err(|()| format!("unknown theme value: {val}"))?,
+				);
+			}
+			ModalInteractionComponent::StringSelect(select)
+				if select.custom_id == WIDTH_SELECT_ID =>
+			{
+				let [val] = select.values.as_slice() else {
+					return Err(format!(
+						"expected 1 width value, got {}",
+						select.values.len()
+					));
+				};
+				width = Some(
+					val.parse::<PageWidth>()
+						.map_err(|()| format!("unknown width value: {val}"))?,
+				);
+			}
 			ModalInteractionComponent::TextInput(input) if input.custom_id == CODE_INPUT_ID => {
-				return Some(input.value.clone());
-			}
-			ModalInteractionComponent::ActionRow(row) => {
-				if let Some(code) = extract_modal_code(&row.components) {
-					return Some(code);
-				}
-			}
-			ModalInteractionComponent::Label(label) => {
-				if let Some(code) = extract_modal_code(std::slice::from_ref(&label.component)) {
-					return Some(code);
-				}
+				code = Some(input.value.clone());
 			}
 			_ => {}
 		}
 	}
-	None
+
+	let theme = theme.ok_or_else(|| "missing theme value in modal submit".to_owned())?;
+	let width = width.ok_or_else(|| "missing width value in modal submit".to_owned())?;
+	let code = code.ok_or_else(|| "missing code value in modal submit".to_owned())?;
+	Ok(ModalSubmission {
+		code,
+		options: RenderOptions { theme, width },
+	})
 }
 
 #[allow(deprecated)]
 fn modal_response(options: RenderOptions, prefill: Option<&str>) -> InteractionResponse {
+	let theme_select = SelectMenuBuilder::new(THEME_SELECT_ID, SelectMenuType::Text)
+		.min_values(1)
+		.max_values(1)
+		.required(true)
+		.option(
+			SelectMenuOptionBuilder::new("Dark", Theme::Dark.as_str())
+				.default(options.theme == Theme::Dark),
+		)
+		.option(
+			SelectMenuOptionBuilder::new("White", Theme::White.as_str())
+				.default(options.theme == Theme::White),
+		)
+		.option(
+			SelectMenuOptionBuilder::new("Transparent", Theme::Transparent.as_str())
+				.default(options.theme == Theme::Transparent),
+		)
+		.build();
+
+	let width_select = SelectMenuBuilder::new(WIDTH_SELECT_ID, SelectMenuType::Text)
+		.min_values(1)
+		.max_values(1)
+		.required(true)
+		.option(
+			SelectMenuOptionBuilder::new("Default (300pt)", PageWidth::Default.as_str())
+				.default(options.width == PageWidth::Default),
+		)
+		.option(
+			SelectMenuOptionBuilder::new("Auto (fit content)", PageWidth::Auto.as_str())
+				.default(options.width == PageWidth::Auto),
+		)
+		.build();
+
 	let value = prefill.filter(|s| !s.is_empty()).map(truncate_prefill);
-	let input = Component::TextInput(TextInput {
+	let code_input = Component::TextInput(TextInput {
 		custom_id: CODE_INPUT_ID.to_owned(),
 		id: None,
-		label: Some(CODE_INPUT_LABEL.to_owned()),
+		label: None,
 		max_length: Some(CODE_INPUT_MAX_LENGTH),
 		min_length: Some(CODE_INPUT_MIN_LENGTH),
 		placeholder: None,
@@ -327,9 +330,17 @@ fn modal_response(options: RenderOptions, prefill: Option<&str>) -> InteractionR
 		style: TextInputStyle::Paragraph,
 		value,
 	});
-	let row = ActionRowBuilder::new().component(input).build();
-	let custom_id = format_custom_id(MODAL_CUSTOM_ID_PREFIX, options);
-	ModalBuilder::new(custom_id, MODAL_TITLE, [row]).build()
+
+	let theme_label = LabelBuilder::new("Theme", Component::SelectMenu(theme_select)).build();
+	let width_label = LabelBuilder::new("Width", Component::SelectMenu(width_select)).build();
+	let code_label = LabelBuilder::new("Typst code", code_input).build();
+
+	ModalBuilder::new(
+		MODAL_CUSTOM_ID,
+		MODAL_TITLE,
+		[theme_label, width_label, code_label],
+	)
+	.build()
 }
 
 fn truncate_prefill(text: &str) -> String {
@@ -340,13 +351,13 @@ fn truncate_prefill(text: &str) -> String {
 	}
 }
 
-fn edit_button_row(options: RenderOptions) -> Component {
+fn edit_button_row() -> Component {
 	Component::ActionRow(
 		ActionRowBuilder::new()
 			.component(
 				ButtonBuilder::new(ButtonStyle::Secondary)
 					.label("Edit")
-					.custom_id(format_custom_id(EDIT_BUTTON_ID_PREFIX, options))
+					.custom_id(EDIT_BUTTON_ID)
 					.build(),
 			)
 			.build(),
@@ -364,16 +375,21 @@ impl TypstCommand {
 		let client = self.client.clone();
 		let interaction = client.interaction(self.application_id);
 		match self.action {
-			TypstAction::OpenModal { options } => {
-				self.open_modal(&interaction, options, None).await
+			TypstAction::OpenModal => {
+				self.open_modal(&interaction, RenderOptions::default(), None)
+					.await;
 			}
-			TypstAction::SubmitModal { ref code, options } => {
-				self.submit_modal(&interaction, code, options).await;
+			TypstAction::SubmitModal(ref submission) => {
+				self.submit_modal(&interaction, submission).await;
 			}
-			TypstAction::Edit { options } => {
-				let prefill = self
+			TypstAction::Edit => {
+				let (prefill, options) = match self
 					.user_id
-					.and_then(|user_id| self.state.get_failed_code(user_id));
+					.and_then(|user_id| self.state.get_failed_attempt(user_id))
+				{
+					Some((code, options)) => (Some(code), options),
+					None => (None, RenderOptions::default()),
+				};
 				self.open_modal(&interaction, options, prefill.as_deref())
 					.await;
 			}
@@ -398,21 +414,32 @@ impl TypstCommand {
 	async fn submit_modal(
 		&self,
 		interaction: &InteractionClient<'_>,
-		code: &str,
-		options: RenderOptions,
+		submission: &Result<ModalSubmission, String>,
 	) {
 		info!("rendering typst");
 
+		let submission = match submission {
+			Ok(submission) => submission,
+			Err(err) => {
+				error!(error = %err, "invalid typst modal submission");
+				self.respond_ephemeral_error(interaction, INTERNAL_ERROR_MESSAGE, false)
+					.await;
+				return;
+			}
+		};
+		let code = submission.code.as_str();
+		let options = submission.options;
+
 		let Some(user_id) = self.user_id else {
 			error!("typst interaction missing invoking user id");
-			self.respond_ephemeral_error(interaction, INTERNAL_ERROR_MESSAGE, None)
+			self.respond_ephemeral_error(interaction, INTERNAL_ERROR_MESSAGE, false)
 				.await;
 			return;
 		};
 		let Some(_in_flight_guard) = InFlightGuard::acquire(&self.state.in_flight, user_id) else {
 			let msg = "You already have a render in progress";
 			warn!(error = msg, "typst render user error");
-			self.respond_ephemeral_error(interaction, msg, None).await;
+			self.respond_ephemeral_error(interaction, msg, false).await;
 			return;
 		};
 
@@ -441,7 +468,7 @@ impl TypstCommand {
 
 		match tokio::time::timeout(FAST_RESPONSE_TIMEOUT, &mut render_fut).await {
 			Ok(Ok(output)) => {
-				self.state.clear_failed_code(user_id);
+				self.state.clear_failed_attempt(user_id);
 				let mut builder = ChannelMessageBuilder::new()
 					.allowed_mentions(AllowedMentions::default())
 					.attachments([Attachment::from_bytes(
@@ -461,10 +488,10 @@ impl TypstCommand {
 				}
 			}
 			Ok(Err(err)) => {
-				self.state.save_failed_code(user_id, code.to_owned());
+				self.state
+					.save_failed_attempt(user_id, code.to_owned(), options);
 				let msg = log_and_message(err);
-				self.respond_ephemeral_error(interaction, &msg, Some(options))
-					.await;
+				self.respond_ephemeral_error(interaction, &msg, true).await;
 			}
 			Err(_) => {
 				let defer = InteractionResponse {
@@ -481,7 +508,7 @@ impl TypstCommand {
 
 				match render_fut.await {
 					Ok(output) => {
-						self.state.clear_failed_code(user_id);
+						self.state.clear_failed_attempt(user_id);
 						let no_mentions = AllowedMentions::default();
 						let notice = page_notice(&output);
 						let attachments = [Attachment::from_bytes(
@@ -498,20 +525,17 @@ impl TypstCommand {
 						}
 						if let Err(err) = req.await {
 							error!(error = ?err, "failed to update deferred typst response");
-							self.state.save_failed_code(user_id, code.to_owned());
-							self.delete_and_followup_error(
-								interaction,
-								INTERNAL_ERROR_MESSAGE,
-								options,
-							)
-							.await;
+							self.state
+								.save_failed_attempt(user_id, code.to_owned(), options);
+							self.delete_and_followup_error(interaction, INTERNAL_ERROR_MESSAGE)
+								.await;
 						}
 					}
 					Err(err) => {
-						self.state.save_failed_code(user_id, code.to_owned());
+						self.state
+							.save_failed_attempt(user_id, code.to_owned(), options);
 						let msg = log_and_message(err);
-						self.delete_and_followup_error(interaction, &msg, options)
-							.await;
+						self.delete_and_followup_error(interaction, &msg).await;
 					}
 				}
 			}
@@ -522,14 +546,14 @@ impl TypstCommand {
 		&self,
 		interaction: &InteractionClient<'_>,
 		message: &str,
-		edit_options: Option<RenderOptions>,
+		with_edit: bool,
 	) {
 		let mut builder = ChannelMessageBuilder::new()
 			.allowed_mentions(AllowedMentions::default())
 			.content(message)
 			.flags(MessageFlags::EPHEMERAL);
-		if let Some(options) = edit_options {
-			builder = builder.components([edit_button_row(options)]);
+		if with_edit {
+			builder = builder.components([edit_button_row()]);
 		}
 		let response = builder.build();
 		if let Err(err) = interaction
@@ -540,17 +564,12 @@ impl TypstCommand {
 		}
 	}
 
-	async fn delete_and_followup_error(
-		&self,
-		interaction: &InteractionClient<'_>,
-		message: &str,
-		options: RenderOptions,
-	) {
+	async fn delete_and_followup_error(&self, interaction: &InteractionClient<'_>, message: &str) {
 		if let Err(err) = interaction.delete_response(&self.token).await {
 			error!(error = ?err, "failed to delete deferred typst response");
 		}
 		let no_mentions = AllowedMentions::default();
-		let components = [edit_button_row(options)];
+		let components = [edit_button_row()];
 		if let Err(err) = interaction
 			.create_followup(&self.token)
 			.allowed_mentions(Some(&no_mentions))
@@ -579,13 +598,17 @@ fn log_and_message(err: RenderError) -> String {
 
 #[cfg(test)]
 mod tests {
-	use twilight_model::application::command::CommandOptionChoiceValue;
+	use twilight_model::application::interaction::modal::{
+		ModalInteractionData, ModalInteractionLabel, ModalInteractionStringSelect,
+		ModalInteractionTextInput,
+	};
 
 	use super::*;
 
 	#[test]
-	fn command_exposes_theme_and_width_options_and_all_contexts() {
+	fn command_has_no_options_and_supports_all_contexts() {
 		let cmd = command();
+		assert!(cmd.options.is_empty());
 		assert_eq!(
 			cmd.integration_types.as_deref(),
 			Some(
@@ -605,109 +628,141 @@ mod tests {
 				][..]
 			)
 		);
-		assert_eq!(cmd.options.len(), 2);
-
-		let theme_opt = &cmd.options[0];
-		assert_eq!(theme_opt.name, THEME_OPTION_NAME);
-		assert_ne!(theme_opt.required, Some(true));
-		let theme_choices: Vec<&str> = theme_opt
-			.choices
-			.as_deref()
-			.unwrap()
-			.iter()
-			.map(|c| match &c.value {
-				CommandOptionChoiceValue::String(v) => v.as_str(),
-				_ => panic!("expected string choice"),
-			})
-			.collect();
-		assert_eq!(theme_choices, ["dark", "white", "transparent"]);
-
-		let width_opt = &cmd.options[1];
-		assert_eq!(width_opt.name, WIDTH_OPTION_NAME);
-		assert_ne!(width_opt.required, Some(true));
-		let width_choices: Vec<&str> = width_opt
-			.choices
-			.as_deref()
-			.unwrap()
-			.iter()
-			.map(|c| match &c.value {
-				CommandOptionChoiceValue::String(v) => v.as_str(),
-				_ => panic!("expected string choice"),
-			})
-			.collect();
-		assert_eq!(width_choices, ["default", "auto"]);
 	}
 
 	#[test]
-	fn custom_id_round_trip_all_combinations() {
-		for theme in [Theme::Dark, Theme::White, Theme::Transparent] {
-			for width in [PageWidth::Default, PageWidth::Auto] {
-				let opts = RenderOptions { theme, width };
-				for prefix in [MODAL_CUSTOM_ID_PREFIX, EDIT_BUTTON_ID_PREFIX] {
-					let id = format_custom_id(prefix, opts);
-					assert!(id.len() <= 100);
-					assert_eq!(parse_custom_id(prefix, &id), Some(Ok(opts)));
-				}
-			}
-		}
-		assert_eq!(
-			parse_custom_id(MODAL_CUSTOM_ID_PREFIX, "other_modal:dark:default"),
-			None
-		);
-		assert_eq!(
-			parse_custom_id(MODAL_CUSTOM_ID_PREFIX, "typst_modal:sepia:default"),
-			Some(Err(()))
-		);
-		assert_eq!(
-			parse_custom_id(EDIT_BUTTON_ID_PREFIX, "typst_edit:dark:wide"),
-			Some(Err(()))
-		);
-		assert_eq!(
-			parse_custom_id(MODAL_CUSTOM_ID_PREFIX, "typst_modal:dark:default:extra"),
-			Some(Err(()))
-		);
-	}
-
-	#[test]
-	#[allow(deprecated)]
-	fn modal_response_has_expected_fields_and_limits() {
+	fn modal_json_has_three_labels_with_expected_fields_defaults_and_limits() {
 		let opts = RenderOptions {
 			theme: Theme::Transparent,
 			width: PageWidth::Auto,
 		};
 		let resp = modal_response(opts, Some("$x^2$"));
-		assert_eq!(resp.kind, InteractionResponseType::Modal);
-		let data = resp.data.unwrap();
-		assert_eq!(
-			data.custom_id.as_deref(),
-			Some("typst_modal:transparent:auto")
-		);
-		assert_eq!(data.title.as_deref(), Some(MODAL_TITLE));
-		let components = data.components.unwrap();
-		assert_eq!(components.len(), 1);
-		let Component::ActionRow(row) = &components[0] else {
-			panic!("expected action row");
-		};
-		assert_eq!(row.components.len(), 1);
-		let Component::TextInput(input) = &row.components[0] else {
-			panic!("expected text input");
-		};
-		assert_eq!(input.custom_id, CODE_INPUT_ID);
-		assert_eq!(input.label.as_deref(), Some(CODE_INPUT_LABEL));
-		assert_eq!(input.style, TextInputStyle::Paragraph);
-		assert_eq!(input.required, Some(true));
-		assert_eq!(input.min_length, Some(1));
-		assert_eq!(input.max_length, Some(4000));
-		assert_eq!(input.value.as_deref(), Some("$x^2$"));
+		let json = serde_json::to_value(&resp).unwrap();
+		assert_eq!(json["type"], 9);
+		assert_eq!(json["data"]["custom_id"], MODAL_CUSTOM_ID);
+		assert_eq!(json["data"]["title"], MODAL_TITLE);
 
-		let empty = modal_response(RenderOptions::default(), None);
-		let Component::ActionRow(row) = &empty.data.unwrap().components.unwrap()[0] else {
-			panic!("expected action row");
+		let components = json["data"]["components"].as_array().unwrap();
+		assert_eq!(components.len(), 3);
+
+		// Label 1: Theme
+		assert_eq!(components[0]["type"], 18);
+		assert_eq!(components[0]["label"], "Theme");
+		let theme = &components[0]["component"];
+		assert_eq!(theme["type"], 3);
+		assert_eq!(theme["custom_id"], THEME_SELECT_ID);
+		assert_eq!(theme["min_values"], 1);
+		assert_eq!(theme["max_values"], 1);
+		let theme_opts = theme["options"].as_array().unwrap();
+		assert_eq!(theme_opts.len(), 3);
+		assert_eq!(theme_opts[0]["label"], "Dark");
+		assert_eq!(theme_opts[0]["value"], "dark");
+		assert_eq!(theme_opts[0]["default"], false);
+		assert_eq!(theme_opts[1]["label"], "White");
+		assert_eq!(theme_opts[1]["value"], "white");
+		assert_eq!(theme_opts[1]["default"], false);
+		assert_eq!(theme_opts[2]["label"], "Transparent");
+		assert_eq!(theme_opts[2]["value"], "transparent");
+		assert_eq!(theme_opts[2]["default"], true);
+
+		// Label 2: Width
+		assert_eq!(components[1]["type"], 18);
+		assert_eq!(components[1]["label"], "Width");
+		let width = &components[1]["component"];
+		assert_eq!(width["type"], 3);
+		assert_eq!(width["custom_id"], WIDTH_SELECT_ID);
+		assert_eq!(width["min_values"], 1);
+		assert_eq!(width["max_values"], 1);
+		let width_opts = width["options"].as_array().unwrap();
+		assert_eq!(width_opts.len(), 2);
+		assert_eq!(width_opts[0]["label"], "Default (300pt)");
+		assert_eq!(width_opts[0]["value"], "default");
+		assert_eq!(width_opts[0]["default"], false);
+		assert_eq!(width_opts[1]["label"], "Auto (fit content)");
+		assert_eq!(width_opts[1]["value"], "auto");
+		assert_eq!(width_opts[1]["default"], true);
+
+		// Label 3: Typst code
+		assert_eq!(components[2]["type"], 18);
+		assert_eq!(components[2]["label"], "Typst code");
+		let code = &components[2]["component"];
+		assert_eq!(code["type"], 4);
+		assert_eq!(code["custom_id"], CODE_INPUT_ID);
+		assert_eq!(code["style"], 2);
+		assert_eq!(code["required"], true);
+		assert_eq!(code["min_length"], 1);
+		assert_eq!(code["max_length"], 4000);
+		assert_eq!(code["value"], "$x^2$");
+		assert!(code.get("label").is_none());
+	}
+
+	#[test]
+	fn extract_modal_submission_reads_values_and_rejects_invalid() {
+		let data = ModalInteractionData {
+			custom_id: MODAL_CUSTOM_ID.to_owned(),
+			resolved: None,
+			components: vec![
+				ModalInteractionComponent::Label(ModalInteractionLabel {
+					id: 1,
+					component: Box::new(ModalInteractionComponent::StringSelect(
+						ModalInteractionStringSelect {
+							id: 2,
+							custom_id: THEME_SELECT_ID.to_owned(),
+							values: vec!["white".to_owned()],
+						},
+					)),
+				}),
+				ModalInteractionComponent::Label(ModalInteractionLabel {
+					id: 3,
+					component: Box::new(ModalInteractionComponent::StringSelect(
+						ModalInteractionStringSelect {
+							id: 4,
+							custom_id: WIDTH_SELECT_ID.to_owned(),
+							values: vec!["auto".to_owned()],
+						},
+					)),
+				}),
+				ModalInteractionComponent::Label(ModalInteractionLabel {
+					id: 5,
+					component: Box::new(ModalInteractionComponent::TextInput(
+						ModalInteractionTextInput {
+							id: 6,
+							custom_id: CODE_INPUT_ID.to_owned(),
+							value: "$x^2$".to_owned(),
+						},
+					)),
+				}),
+			],
 		};
-		let Component::TextInput(input) = &row.components[0] else {
-			panic!("expected text input");
-		};
-		assert_eq!(input.value, None);
+		assert_eq!(
+			extract_modal_submission(&data.components),
+			Ok(ModalSubmission {
+				code: "$x^2$".to_owned(),
+				options: RenderOptions {
+					theme: Theme::White,
+					width: PageWidth::Auto,
+				},
+			})
+		);
+
+		// Unknown theme value is rejected.
+		let mut bad_theme = data.clone();
+		bad_theme.components[0] = ModalInteractionComponent::Label(ModalInteractionLabel {
+			id: 1,
+			component: Box::new(ModalInteractionComponent::StringSelect(
+				ModalInteractionStringSelect {
+					id: 2,
+					custom_id: THEME_SELECT_ID.to_owned(),
+					values: vec!["sepia".to_owned()],
+				},
+			)),
+		});
+		assert!(extract_modal_submission(&bad_theme.components).is_err());
+
+		// Missing width component is rejected.
+		let mut missing_width = data;
+		missing_width.components.remove(1);
+		assert!(extract_modal_submission(&missing_width.components).is_err());
 	}
 
 	#[test]
