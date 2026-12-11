@@ -15,9 +15,7 @@ pub struct DaumClient {
 
 impl Default for DaumClient {
 	fn default() -> Self {
-		// shortcut: ring has no post-quantum kx (deprecated in rustls 0.23.48); switch to aws-lc-rs when the musl build is verified.
-		#[allow(deprecated)]
-		let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+		let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 		let tls_config = rustls::ClientConfig::builder_with_provider(provider)
 			.with_safe_default_protocol_versions()
 			.unwrap()
