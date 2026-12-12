@@ -86,16 +86,20 @@ impl DaumClient {
 					.collect()
 			});
 		let (_, dict_start) = html.split_once(r#"tit_word">"#)?;
-		let (_, lemma_start) = dict_start.split_once(r#"표제어 클릭">"#).unwrap();
+		let (_, lemma_start) = dict_start.split_once(r#"표제어 클릭">"#)?;
 		let (dirty_lemma, after_lemma) = lemma_start.split_once("</a>")?;
 		let hit = if dict_start.starts_with("영어사전") || dict_start.starts_with("영영사전")
 		{
 			// sup example: A²
-			let lemma = unhtml_sup(&remove_simple_tag(
+			let mut lemma = unhtml_sup(&remove_simple_tag(
 				dirty_lemma,
 				r#"<span class="txt_emph1">"#,
 				"</span>",
 			));
+			// num_sup is the homograph number (D²: 2nd entry for "D"), not part of the word
+			if let Some(sup) = lemma.find(r#"<sup class="num_sup">"#) {
+				lemma.truncate(sup);
+			}
 			let (list_search, after_list) = after_lemma.split_once("</ul>").unwrap();
 			let definitions = parse_list_search(list_search);
 			let phonetics = after_list
