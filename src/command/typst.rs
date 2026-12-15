@@ -14,7 +14,7 @@ use twilight_model::{
 		interaction::{modal::ModalInteractionComponent, InteractionContextType, InteractionData},
 	},
 	channel::message::{
-		component::{ButtonStyle, SelectMenuType, TextInput, TextInputStyle},
+		component::{ButtonStyle, Checkbox, SelectMenuType, TextInput, TextInputStyle},
 		AllowedMentions, Component, MessageFlags,
 	},
 	gateway::payload::incoming::InteractionCreate,
@@ -49,6 +49,7 @@ struct FailedAttemptEntry {
 	generation: u64,
 	code: String,
 	options: RenderOptions,
+	spoiler: bool,
 }
 
 #[derive(Default)]
@@ -64,11 +65,13 @@ const MODAL_CUSTOM_ID: &str = "typst_modal";
 const MODAL_TITLE: &str = "Typst";
 const THEME_SELECT_ID: &str = "theme";
 const WIDTH_SELECT_ID: &str = "width";
+const SPOILER_CHECKBOX_ID: &str = "spoiler";
 const CODE_INPUT_ID: &str = "code";
 const CODE_INPUT_MIN_LENGTH: u16 = 1;
 const CODE_INPUT_MAX_LENGTH: u16 = 4000;
 const EDIT_BUTTON_ID: &str = "typst_edit";
 const ATTACHMENT_NAME: &str = "typst.webp";
+const SPOILER_ATTACHMENT_NAME: &str = "SPOILER_typst.webp";
 const INTERNAL_ERROR_MESSAGE: &str = "Rendering failed.";
 const FAST_RESPONSE_TIMEOUT: Duration = Duration::from_millis(2500);
 const PERMIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -92,7 +95,13 @@ impl TypstState {
 		}
 	}
 
-	fn save_failed_attempt(&self, user_id: Id<UserMarker>, code: String, options: RenderOptions) {
+	fn save_failed_attempt(
+		&self,
+		user_id: Id<UserMarker>,
+		code: String,
+		options: RenderOptions,
+		spoiler: bool,
+	) {
 		let generation = {
 			let mut store = self.failed_attempts.lock().unwrap();
 			store.next_generation = store.next_generation.wrapping_add(1);
@@ -103,6 +112,7 @@ impl TypstState {
 					generation,
 					code,
 					options,
+					spoiler,
 				},
 			);
 			generation
@@ -129,13 +139,13 @@ impl TypstState {
 			.remove(&user_id);
 	}
 
-	fn get_failed_attempt(&self, user_id: Id<UserMarker>) -> Option<(String, RenderOptions)> {
+	fn get_failed_attempt(&self, user_id: Id<UserMarker>) -> Option<(String, RenderOptions, bool)> {
 		self.failed_attempts
 			.lock()
 			.unwrap()
 			.entries
 			.get(&user_id)
-			.map(|entry| (entry.code.clone(), entry.options))
+			.map(|entry| (entry.code.clone(), entry.options, entry.spoiler))
 	}
 }
 
@@ -168,6 +178,7 @@ pub(super) struct TypstCommand {
 struct ModalSubmission {
 	code: String,
 	options: RenderOptions,
+	spoiler: bool,
 }
 
 enum TypstAction {
@@ -233,6 +244,7 @@ fn extract_modal_submission(
 ) -> Result<ModalSubmission, String> {
 	let mut theme = None;
 	let mut width = None;
+	let mut spoiler = false;
 	let mut code = None;
 
 	for component in components {
@@ -268,6 +280,11 @@ fn extract_modal_submission(
 						.map_err(|()| format!("unknown width value: {val}"))?,
 				);
 			}
+			ModalInteractionComponent::Checkbox(checkbox)
+				if checkbox.custom_id == SPOILER_CHECKBOX_ID =>
+			{
+				spoiler = checkbox.value;
+			}
 			ModalInteractionComponent::TextInput(input) if input.custom_id == CODE_INPUT_ID => {
 				code = Some(input.value.clone());
 			}
@@ -281,11 +298,16 @@ fn extract_modal_submission(
 	Ok(ModalSubmission {
 		code,
 		options: RenderOptions { theme, width },
+		spoiler,
 	})
 }
 
 #[allow(deprecated)]
-fn modal_response(options: RenderOptions, prefill: Option<&str>) -> InteractionResponse {
+fn modal_response(
+	options: RenderOptions,
+	spoiler: bool,
+	prefill: Option<&str>,
+) -> InteractionResponse {
 	let theme_select = SelectMenuBuilder::new(THEME_SELECT_ID, SelectMenuType::Text)
 		.min_values(1)
 		.max_values(1)
@@ -318,6 +340,12 @@ fn modal_response(options: RenderOptions, prefill: Option<&str>) -> InteractionR
 		)
 		.build();
 
+	let spoiler_checkbox = Component::Checkbox(Checkbox {
+		custom_id: SPOILER_CHECKBOX_ID.to_owned(),
+		default: Some(spoiler),
+		id: None,
+	});
+
 	let value = prefill.filter(|s| !s.is_empty()).map(truncate_prefill);
 	let code_input = Component::TextInput(TextInput {
 		custom_id: CODE_INPUT_ID.to_owned(),
@@ -333,12 +361,13 @@ fn modal_response(options: RenderOptions, prefill: Option<&str>) -> InteractionR
 
 	let theme_label = LabelBuilder::new("Theme", Component::SelectMenu(theme_select)).build();
 	let width_label = LabelBuilder::new("Width", Component::SelectMenu(width_select)).build();
+	let spoiler_label = LabelBuilder::new("Spoiler", spoiler_checkbox).build();
 	let code_label = LabelBuilder::new("Typst code", code_input).build();
 
 	ModalBuilder::new(
 		MODAL_CUSTOM_ID,
 		MODAL_TITLE,
-		[theme_label, width_label, code_label],
+		[theme_label, width_label, spoiler_label, code_label],
 	)
 	.build()
 }
@@ -364,6 +393,14 @@ fn edit_button_row() -> Component {
 	)
 }
 
+const fn attachment_name(spoiler: bool) -> &'static str {
+	if spoiler {
+		SPOILER_ATTACHMENT_NAME
+	} else {
+		ATTACHMENT_NAME
+	}
+}
+
 fn page_notice(output: &RenderOutput) -> Option<String> {
 	(output.page_count > 1)
 		.then(|| format!("Only the first page is shown ({} pages)", output.page_count))
@@ -376,21 +413,21 @@ impl TypstCommand {
 		let interaction = client.interaction(self.application_id);
 		match self.action {
 			TypstAction::OpenModal => {
-				self.open_modal(&interaction, RenderOptions::default(), None)
+				self.open_modal(&interaction, RenderOptions::default(), false, None)
 					.await;
 			}
 			TypstAction::SubmitModal(ref submission) => {
 				self.submit_modal(&interaction, submission).await;
 			}
 			TypstAction::Edit => {
-				let (prefill, options) = match self
+				let (prefill, options, spoiler) = match self
 					.user_id
 					.and_then(|user_id| self.state.get_failed_attempt(user_id))
 				{
-					Some((code, options)) => (Some(code), options),
-					None => (None, RenderOptions::default()),
+					Some((code, options, spoiler)) => (Some(code), options, spoiler),
+					None => (None, RenderOptions::default(), false),
 				};
-				self.open_modal(&interaction, options, prefill.as_deref())
+				self.open_modal(&interaction, options, spoiler, prefill.as_deref())
 					.await;
 			}
 		}
@@ -400,9 +437,10 @@ impl TypstCommand {
 		&self,
 		interaction: &InteractionClient<'_>,
 		options: RenderOptions,
+		spoiler: bool,
 		prefill: Option<&str>,
 	) {
-		let modal = modal_response(options, prefill);
+		let modal = modal_response(options, spoiler, prefill);
 		if let Err(err) = interaction
 			.create_response(self.interaction_id, &self.token, &modal)
 			.await
@@ -429,6 +467,7 @@ impl TypstCommand {
 		};
 		let code = submission.code.as_str();
 		let options = submission.options;
+		let spoiler = submission.spoiler;
 
 		let Some(user_id) = self.user_id else {
 			error!("typst interaction missing invoking user id");
@@ -472,7 +511,7 @@ impl TypstCommand {
 				let mut builder = ChannelMessageBuilder::new()
 					.allowed_mentions(AllowedMentions::default())
 					.attachments([Attachment::from_bytes(
-						ATTACHMENT_NAME.to_owned(),
+						attachment_name(spoiler).to_owned(),
 						output.webp.clone(),
 						1,
 					)]);
@@ -489,7 +528,7 @@ impl TypstCommand {
 			}
 			Ok(Err(err)) => {
 				self.state
-					.save_failed_attempt(user_id, code.to_owned(), options);
+					.save_failed_attempt(user_id, code.to_owned(), options, spoiler);
 				let msg = log_and_message(err);
 				self.respond_ephemeral_error(interaction, &msg, true).await;
 			}
@@ -512,7 +551,7 @@ impl TypstCommand {
 						let no_mentions = AllowedMentions::default();
 						let notice = page_notice(&output);
 						let attachments = [Attachment::from_bytes(
-							ATTACHMENT_NAME.to_owned(),
+							attachment_name(spoiler).to_owned(),
 							output.webp,
 							1,
 						)];
@@ -525,15 +564,19 @@ impl TypstCommand {
 						}
 						if let Err(err) = req.await {
 							error!(error = ?err, "failed to update deferred typst response");
-							self.state
-								.save_failed_attempt(user_id, code.to_owned(), options);
+							self.state.save_failed_attempt(
+								user_id,
+								code.to_owned(),
+								options,
+								spoiler,
+							);
 							self.delete_and_followup_error(interaction, INTERNAL_ERROR_MESSAGE)
 								.await;
 						}
 					}
 					Err(err) => {
 						self.state
-							.save_failed_attempt(user_id, code.to_owned(), options);
+							.save_failed_attempt(user_id, code.to_owned(), options, spoiler);
 						let msg = log_and_message(err);
 						self.delete_and_followup_error(interaction, &msg).await;
 					}
@@ -599,8 +642,8 @@ fn log_and_message(err: RenderError) -> String {
 #[cfg(test)]
 mod tests {
 	use twilight_model::application::interaction::modal::{
-		ModalInteractionData, ModalInteractionLabel, ModalInteractionStringSelect,
-		ModalInteractionTextInput,
+		ModalInteractionCheckbox, ModalInteractionData, ModalInteractionLabel,
+		ModalInteractionStringSelect, ModalInteractionTextInput,
 	};
 
 	use super::*;
@@ -631,19 +674,19 @@ mod tests {
 	}
 
 	#[test]
-	fn modal_json_has_three_labels_with_expected_fields_defaults_and_limits() {
+	fn modal_json_has_four_labels_with_expected_fields_defaults_and_limits() {
 		let opts = RenderOptions {
 			theme: Theme::Transparent,
 			width: PageWidth::Auto,
 		};
-		let resp = modal_response(opts, Some("$x^2$"));
+		let resp = modal_response(opts, true, Some("$x^2$"));
 		let json = serde_json::to_value(&resp).unwrap();
 		assert_eq!(json["type"], 9);
 		assert_eq!(json["data"]["custom_id"], MODAL_CUSTOM_ID);
 		assert_eq!(json["data"]["title"], MODAL_TITLE);
 
 		let components = json["data"]["components"].as_array().unwrap();
-		assert_eq!(components.len(), 3);
+		assert_eq!(components.len(), 4);
 
 		// Label 1: Theme
 		assert_eq!(components[0]["type"], 18);
@@ -682,10 +725,18 @@ mod tests {
 		assert_eq!(width_opts[1]["value"], "auto");
 		assert_eq!(width_opts[1]["default"], true);
 
-		// Label 3: Typst code
+		// Label 3: Spoiler
 		assert_eq!(components[2]["type"], 18);
-		assert_eq!(components[2]["label"], "Typst code");
-		let code = &components[2]["component"];
+		assert_eq!(components[2]["label"], "Spoiler");
+		let spoiler = &components[2]["component"];
+		assert_eq!(spoiler["type"], 23);
+		assert_eq!(spoiler["custom_id"], SPOILER_CHECKBOX_ID);
+		assert_eq!(spoiler["default"], true);
+
+		// Label 4: Typst code
+		assert_eq!(components[3]["type"], 18);
+		assert_eq!(components[3]["label"], "Typst code");
+		let code = &components[3]["component"];
 		assert_eq!(code["type"], 4);
 		assert_eq!(code["custom_id"], CODE_INPUT_ID);
 		assert_eq!(code["style"], 2);
@@ -694,6 +745,15 @@ mod tests {
 		assert_eq!(code["max_length"], 4000);
 		assert_eq!(code["value"], "$x^2$");
 		assert!(code.get("label").is_none());
+
+		let resp_no_spoiler = modal_response(opts, false, None);
+		let json_no_spoiler = serde_json::to_value(&resp_no_spoiler).unwrap();
+		assert_eq!(
+			json_no_spoiler["data"]["components"][2]["component"]["default"],
+			false
+		);
+		assert_eq!(attachment_name(false), "typst.webp");
+		assert_eq!(attachment_name(true), "SPOILER_typst.webp");
 	}
 
 	#[test]
@@ -724,9 +784,19 @@ mod tests {
 				}),
 				ModalInteractionComponent::Label(ModalInteractionLabel {
 					id: 5,
+					component: Box::new(ModalInteractionComponent::Checkbox(
+						ModalInteractionCheckbox {
+							id: 6,
+							custom_id: SPOILER_CHECKBOX_ID.to_owned(),
+							value: true,
+						},
+					)),
+				}),
+				ModalInteractionComponent::Label(ModalInteractionLabel {
+					id: 7,
 					component: Box::new(ModalInteractionComponent::TextInput(
 						ModalInteractionTextInput {
-							id: 6,
+							id: 8,
 							custom_id: CODE_INPUT_ID.to_owned(),
 							value: "$x^2$".to_owned(),
 						},
@@ -742,6 +812,46 @@ mod tests {
 					theme: Theme::White,
 					width: PageWidth::Auto,
 				},
+				spoiler: true,
+			})
+		);
+
+		// Unchecked spoiler produces spoiler: false.
+		let mut unchecked_spoiler = data.clone();
+		unchecked_spoiler.components[2] = ModalInteractionComponent::Label(ModalInteractionLabel {
+			id: 5,
+			component: Box::new(ModalInteractionComponent::Checkbox(
+				ModalInteractionCheckbox {
+					id: 6,
+					custom_id: SPOILER_CHECKBOX_ID.to_owned(),
+					value: false,
+				},
+			)),
+		});
+		assert_eq!(
+			extract_modal_submission(&unchecked_spoiler.components),
+			Ok(ModalSubmission {
+				code: "$x^2$".to_owned(),
+				options: RenderOptions {
+					theme: Theme::White,
+					width: PageWidth::Auto,
+				},
+				spoiler: false,
+			})
+		);
+
+		// Missing spoiler checkbox defaults to false.
+		let mut missing_spoiler = data.clone();
+		missing_spoiler.components.remove(2);
+		assert_eq!(
+			extract_modal_submission(&missing_spoiler.components),
+			Ok(ModalSubmission {
+				code: "$x^2$".to_owned(),
+				options: RenderOptions {
+					theme: Theme::White,
+					width: PageWidth::Auto,
+				},
+				spoiler: false,
 			})
 		);
 
