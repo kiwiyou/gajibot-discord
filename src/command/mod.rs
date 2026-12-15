@@ -50,7 +50,7 @@ impl CommandHandler {
 			.id;
 		self.client
 			.interaction(application_id)
-			.set_global_commands(&[typst::command()])
+			.set_global_commands(&[typst::command(), daum::command()])
 			.await
 			.unwrap();
 		info!("begin handling event");
@@ -83,6 +83,10 @@ impl CommandHandler {
 						}
 						Event::InteractionCreate(event) => {
 							if let Some(command) = self.extract_typst(application_id, &event) {
+								tokio::spawn(command.handle());
+							} else if let Some(command) =
+								self.extract_daum_interaction(application_id, &event)
+							{
 								tokio::spawn(command.handle());
 							}
 						}
